@@ -21,12 +21,21 @@ The design is that there are three components fitting together in this project:
 
 """
 
+import contextlib
 import datetime
 import logging
 import numbers
+import os
+import pickle
 import sys
+import tempfile
 
 import numpy as np
+
+try:
+    import cloudpickle as pickler
+except ImportError:
+    import pickle as pickler
 
 try:
     import bson  # -- comes with pymongo
@@ -496,6 +505,134 @@ class Trials:
     def delete_all(self):
         self._dynamic_trials = []
         self.attachments = {}
+        self.refresh()
+
+    # -- persistence ---------------------------------------------------
+    #
+    # A checkpoint must be sufficient to rebuild every view of this
+    # Trials object: all trial documents (completed, running, new and
+    # failed/error jobs), the allocated-tid index, and attachments.
+    # Writes are atomic (temp file + os.replace) and the pickle is fully
+    # round-tripped before it is published, so a crash or a failed write
+    # can never leave a half-written checkpoint in place of the previous
+    # good one.
+
+    def _validate_restored_state(self):
+        """Check that all components of a restored checkpoint are present
+        and mutually consistent. Raises InvalidTrial otherwise."""
+        if not isinstance(self._dynamic_trials, list):
+            raise InvalidTrial(
+                "restored trials state has no trial list",
+                type(self._dynamic_trials),
+            )
+        if not isinstance(self._ids, set):
+            raise InvalidTrial(
+                "restored trials state has no tid index", type(self._ids)
+            )
+        if not isinstance(self.attachments, dict):
+            raise InvalidTrial(
+                "restored trials state has no attachments store",
+                type(self.attachments),
+            )
+        seen_tids = set()
+        for doc in self._dynamic_trials:
+            self.assert_valid_trial(doc)
+            if doc["tid"] in seen_tids:
+                raise InvalidTrial("duplicate tid in restored state", doc["tid"])
+            seen_tids.add(doc["tid"])
+        missing = self._ids - seen_tids
+        if missing:
+            raise InvalidTrial(
+                "tid index references trials missing from restored state",
+                sorted(missing, key=repr),
+            )
+
+    def save(self, fs_file):
+        """Atomically persist the complete trials state to ``fs_file``.
+
+        Everything needed to reconstruct this object is written: every
+        entry of ``_dynamic_trials`` (including new, running and failed
+        jobs that do not appear in the public ``trials`` view), the
+        allocated-tid index ``_ids`` and the attachments store.
+
+        The pickle is written to a temporary file in the same directory,
+        verified by loading it back, and only then moved over
+        ``fs_file`` with ``os.replace``. A crash or failed write therefore
+        leaves any previously saved valid checkpoint untouched.
+
+        Parameters
+        ----------
+        fs_file : str or os.PathLike
+            Destination file path.
+        """
+        fs_file = os.fspath(fs_file)
+        directory = os.path.dirname(os.path.abspath(fs_file))
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".hyperopt-trials-", suffix=".pkl.tmp", dir=directory
+        )
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                pickler.dump(self, handle, protocol=pickle.HIGHEST_PROTOCOL)
+                handle.flush()
+                os.fsync(handle.fileno())
+            # -- verify the bytes on disk form a complete, valid
+            #    checkpoint before publishing them
+            candidate = type(self).load(tmp_path)
+            candidate._validate_restored_state()
+            os.replace(tmp_path, fs_file)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.remove(tmp_path)
+            raise
+
+    @classmethod
+    def load(cls, fs_file):
+        """Restore a trials object previously written by :meth:`save`.
+
+        The whole checkpoint is unpickled into a temporary object and
+        validated before it is returned; a corrupt or truncated file
+        raises an exception instead of returning a half-recovered
+        object. The caller's existing state (and any previous valid
+        checkpoint file) is never overwritten by a failed load.
+
+        Parameters
+        ----------
+        fs_file : str or os.PathLike
+            Checkpoint file path produced by :meth:`save`.
+
+        Returns
+        -------
+        Trials
+            A trials object of the same class as the saved one, with all
+            trial documents, tid assignments and attachments restored.
+        """
+        fs_file = os.fspath(fs_file)
+        with open(fs_file, "rb") as handle:
+            rval = pickler.load(handle)
+        if not isinstance(rval, cls):
+            raise InvalidTrial(
+                "checkpoint does not contain a %s instance" % cls.__name__,
+                type(rval),
+            )
+        rval._validate_restored_state()
+        rval.refresh()
+        return rval
+
+    def __getstate__(self):
+        # -- persist the full instance state (subclasses such as
+        #    MongoTrials carry their own attributes), but drop the
+        #    derived _trials view, which refresh() recomputes on restore
+        state = self.__dict__.copy()
+        state.pop("_trials", None)
+        return state
+
+    def __setstate__(self, state):
+        # -- also accepts checkpoints pickled before save()/load()
+        #    existed, whose state is the plain object __dict__
+        self.__dict__.update(state)
+        self._ids = set(self._ids)
+        if not hasattr(self, "attachments") or self.attachments is None:
+            self.attachments = {}
         self.refresh()
 
     def count_by_state_synced(self, arg, trials=None):

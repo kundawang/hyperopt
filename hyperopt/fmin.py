@@ -296,7 +296,9 @@ class FMinIter:
 
                 self.trials.refresh()
                 if self.trials_save_file != "":
-                    pickler.dump(self.trials, open(self.trials_save_file, "wb"))
+                    # -- atomic write, verified before it replaces the
+                    #    previous valid checkpoint
+                    self.trials.save(self.trials_save_file)
                 if self.early_stop_fn is not None:
                     stop, kwargs = self.early_stop_fn(
                         self.trials, *self.early_stop_args
@@ -486,8 +488,15 @@ def fmin(
 
     trials_save_file: str, default ""
         Optional file name to save the trials object to every iteration.
-        If specified and the file already exists, will load from this file when
-        trials=None instead of creating a new base.Trials object
+        The full trials state -- including running, scheduled and failed
+        trials, the tid index and attachments -- is checkpointed
+        atomically: the file is only replaced after the new checkpoint
+        has been written and verified, so an interrupted or corrupt write
+        leaves the previous valid checkpoint intact.
+        If specified and the file already exists, a validated trials
+        object is loaded from this file when trials=None instead of
+        creating a new base.Trials object; a corrupt checkpoint raises
+        rather than returning a half-recovered object.
 
     Returns
     -------
@@ -552,7 +561,10 @@ def fmin(
 
     if trials is None:
         if os.path.exists(trials_save_file):
-            trials = pickler.load(open(trials_save_file, "rb"))
+            # -- validates the checkpoint and never returns a
+            #    half-recovered object; an exception leaves the file
+            #    untouched so the previous good state remains on disk
+            trials = base.Trials.load(trials_save_file)
         elif points_to_evaluate is None:
             trials = base.Trials()
         else:
