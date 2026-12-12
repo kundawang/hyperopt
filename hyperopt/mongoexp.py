@@ -701,6 +701,19 @@ class MongoTrials(Trials):
             connection_string = arg
             self.handle = MongoJobs.new_from_connection_str(connection_string)
         self.handle.create_indexes()
+        # -- initialise the shared identity-table machinery from the base
+        #    class without running its in-memory refresh(). tids themselves
+        #    are minted atomically by new_trial_ids() via the db job_ids
+        #    counter; these structures keep local view/insert bookkeeping
+        #    consistent with the base-class identity lifecycle.
+        import threading
+
+        self._ids = set()
+        self._stored_tids = set()
+        self._tid_high_water = [-1]
+        self._lock = threading.RLock()
+        self._dynamic_trials = []
+        self.attachments = {}
         self._exp_key = exp_key
         self.cmd = cmd
         self.workdir = workdir

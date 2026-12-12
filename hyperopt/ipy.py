@@ -40,11 +40,6 @@ class IPythonTrials(Trials):
         Trials.__init__(self)
         self._testing_fmin_was_called = False
 
-    def _insert_trial_docs(self, docs):
-        rval = [doc["tid"] for doc in docs]
-        self._dynamic_trials.extend(docs)
-        return rval
-
     def refresh(self):
         job_map = {}
 
@@ -204,11 +199,18 @@ class IPythonTrials(Trials):
         del rval["_client"]
         del rval["_trials"]
         del rval["job_map"]
+        # threading.RLock is not picklable; recreated in __setstate__.
+        rval["_lock"] = None
+        # tolerate pickles written before the stored-tid index existed
+        rval.setdefault("_stored_tids", set())
         # print rval.keys()
         return rval
 
     def __setstate__(self, dct):
         self.__dict__ = dct
+        import threading
+
+        self._lock = threading.RLock()
         self.job_map = {}
         Trials.refresh(self)
 

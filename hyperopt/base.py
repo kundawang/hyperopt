@@ -25,6 +25,7 @@ import datetime
 import logging
 import numbers
 import sys
+import threading
 
 import numpy as np
 
@@ -40,6 +41,7 @@ from . import pyll
 from .exceptions import (
     AllTrialsFailed,
     DuplicateLabel,
+    DuplicateTrial,
     InvalidLoss,
     InvalidResultStatus,
     InvalidTrial,
@@ -284,17 +286,52 @@ class Trials:
     asynchronous = False
 
     def __init__(self, exp_key=None, refresh=True):
+        # -- Identity table (the ledger of every tid ever issued or loaded).
+        #    It is independent of the job state: failed and cancelled
+        #    identities stay registered so their tids can never be silently
+        #    re-issued to another trial. `_ids` is the authoritative set of
+        #    visible/allocated tids; `_tid_high_water` is the strictly
+        #    monotonic counter used to mint new integer tids.
         self._ids = set()
+        # tids whose document has actually been stored (a subset of _ids).
+        # Maintained alongside _dynamic_trials for O(1) duplicate checks.
+        self._stored_tids = set()
+        # Mutable container so that views sharing the same identity table
+        # also share the monotonic counter (ints would be rebound locally).
+        self._tid_high_water = [-1]
+        # Guards the identity table, the high-water mark and
+        # _dynamic_trials against interleaved access from parallel worker
+        # threads (e.g. SparkTrials dispatcher / task threads).
+        self._lock = threading.RLock()
         self._dynamic_trials = []
         self._exp_key = exp_key
         self.attachments = {}
         if refresh:
             self.refresh()
 
+    def __getstate__(self):
+        # threading.RLock is not picklable; it is recreated on unpickle.
+        state = self.__dict__.copy()
+        state["_lock"] = None
+        # tolerate pickles written before the stored-tid index existed
+        state.setdefault("_stored_tids", set())
+        return state
+
+    def __setstate__(self, state):
+        state.setdefault("_stored_tids", set())
+        self.__dict__.update(state)
+        self._lock = threading.RLock()
+
     def view(self, exp_key=None, refresh=True):
         rval = object.__new__(self.__class__)
         rval._exp_key = exp_key
+        # -- views share the same identity table, lock and backing storage
+        #    as the trials they were derived from: a tid minted through a
+        #    view must be visible to every other view of the same Trials.
         rval._ids = self._ids
+        rval._stored_tids = self._stored_tids
+        rval._tid_high_water = self._tid_high_water
+        rval._lock = self._lock
         rval._dynamic_trials = self._dynamic_trials
         rval.attachments = self.attachments
         if refresh:
@@ -349,17 +386,74 @@ class Trials:
 
     def refresh(self):
         # In MongoTrials, this method fetches from database
-        if self._exp_key is None:
-            self._trials = [
-                tt for tt in self._dynamic_trials if tt["state"] in JOB_VALID_STATES
-            ]
-        else:
-            self._trials = [
-                tt
-                for tt in self._dynamic_trials
-                if (tt["state"] in JOB_VALID_STATES and tt["exp_key"] == self._exp_key)
-            ]
-        self._ids.update([tt["tid"] for tt in self._trials])
+        with self._lock:
+            if self._exp_key is None:
+                self._trials = [
+                    tt
+                    for tt in self._dynamic_trials
+                    if tt["state"] in JOB_VALID_STATES
+                ]
+            else:
+                self._trials = [
+                    tt
+                    for tt in self._dynamic_trials
+                    if (
+                        tt["state"] in JOB_VALID_STATES
+                        and tt["exp_key"] == self._exp_key
+                    )
+                ]
+            # -- sync every identity, including error/cancel ones that
+            #    are excluded from the visible _trials view, so a tid is
+            #    never handed out twice. Idempotent: docs already stored are
+            #    simply re-confirmed, reservations stay valid.
+            self._sync_identity_table()
+
+    def _sync_identity_table(self):
+        """Make the identity table cover every stored doc (idempotent).
+
+        Called by `refresh`. It never rejects already-stored documents: it
+        adopts tids that were supplied directly through `insert_trial_docs`
+        (e.g. `generate_trials_to_calculate` or docs loaded from disk) and
+        advances the high-water mark past them, while verifying that no two
+        stored documents share the same tid.
+        """
+        seen = set()
+        for tt in self._dynamic_trials:
+            tid = tt["tid"]
+            if tid in seen:
+                raise DuplicateTrial(tid, existing=tt, new=tt)
+            seen.add(tid)
+            if tid not in self._ids:
+                self._ids.add(tid)
+                if (
+                    isinstance(tid, int)
+                    and not isinstance(tid, bool)
+                    and tid > self._tid_high_water[0]
+                ):
+                    self._tid_high_water[0] = tid
+        # rebuild the O(1) stored-tid index from the backing storage
+        self._stored_tids = seen
+
+    def _register_tid(self, tid, doc=None):
+        """Register a tid in the identity table for a newly inserted document.
+
+        A tid already present in the table is fine as long as it is merely a
+        reservation made by `new_trial_ids` that no document has claimed yet.
+        A second *document* carrying the same tid is always rejected, so an
+        identity can never be silently taken over by another trial (not even
+        after the first document failed or was cancelled).
+        """
+        if tid in self._stored_tids:
+            existing = next(tt for tt in self._dynamic_trials if tt["tid"] == tid)
+            raise DuplicateTrial(tid, existing=existing, new=doc)
+        if tid not in self._ids:
+            self._ids.add(tid)
+            if (
+                isinstance(tid, int)
+                and not isinstance(tid, bool)
+                and tid > self._tid_high_water[0]
+            ):
+                self._tid_high_water[0] = tid
 
     @property
     def trials(self):
@@ -368,6 +462,77 @@ class Trials:
     @property
     def tids(self):
         return [tt["tid"] for tt in self._trials]
+
+    @property
+    def _all_trials(self):
+        """Every stored identity regardless of its state.
+
+        Unlike `trials` (which intentionally hides error/cancel jobs from the
+        optimization loop), this list keeps failed and cancelled identities
+        locatable with their original parameters and error records.
+        """
+        if self._exp_key is None:
+            return list(self._dynamic_trials)
+        return [
+            tt for tt in self._dynamic_trials if tt["exp_key"] == self._exp_key
+        ]
+
+    def trials_by_state(self, states):
+        """Return all stored trial documents whose state is in `states`.
+
+        Counts error/cancel identities even though they are excluded from
+        the visible `trials` view and from completion statistics.
+        """
+        states = set(states)
+        assert all(x in JOB_STATES for x in states)
+        if self._exp_key is None:
+            return [tt for tt in self._dynamic_trials if tt["state"] in states]
+        return [
+            tt
+            for tt in self._dynamic_trials
+            if tt["state"] in states and tt["exp_key"] == self._exp_key
+        ]
+
+    @property
+    def failed_trials(self):
+        """Trial identities that terminated with JOB_STATE_ERROR."""
+        return self.trials_by_state([JOB_STATE_ERROR])
+
+    @property
+    def cancelled_trials(self):
+        """Trial identities that were cancelled (JOB_STATE_CANCEL)."""
+        return self.trials_by_state([JOB_STATE_CANCEL])
+
+    @property
+    def identity_tids(self):
+        """Snapshot of the independent identity table (every issued tid)."""
+        with self._lock:
+            return set(self._ids)
+
+    def assert_identity_consistency(self):
+        """Verify visible numbering is consistent with the identity table.
+
+        Every stored document must have a distinct tid and every stored tid
+        must be registered in the identity table (the table may additionally
+        hold reservations minted by `new_trial_ids` whose documents have not
+        been stored yet, e.g. after a transient storage failure). Raises
+        DuplicateTrial on a collision.
+        """
+        with self._lock:
+            docs = self._all_trials
+            doc_tids = [tt["tid"] for tt in docs]
+            if len(set(doc_tids)) != len(doc_tids):
+                dupes = sorted(
+                    {tid for tid in doc_tids if doc_tids.count(tid) > 1},
+                    key=repr,
+                )
+                raise DuplicateTrial(dupes[0])
+            if not set(doc_tids).issubset(self._ids):
+                missing = sorted(set(doc_tids) - self._ids, key=repr)
+                raise DuplicateTrial(
+                    "stored tids missing from identity table: %r" % (missing,)
+                )
+            return True
 
     @property
     def specs(self):
@@ -417,14 +582,41 @@ class Trials:
                 raise
         if trial["exp_key"] != self._exp_key:
             raise InvalidTrial("wrong exp_key", (trial["exp_key"], self._exp_key))
-        # XXX how to assert that tids are unique?
+        # -- uniqueness is enforced against stored documents (which may carry
+        #    tids that are merely reserved in the identity table) when the
+        #    doc is actually inserted; see _insert_trial_docs().
         return trial
 
     def _insert_trial_docs(self, docs):
         """insert with no error checking"""
-        rval = [doc["tid"] for doc in docs]
-        self._dynamic_trials.extend(docs)
-        return rval
+        with self._lock:
+            rval = [doc["tid"] for doc in docs]
+            # -- validate the whole batch before touching storage so a
+            #    duplicate (with an existing doc or within the batch) leaves
+            #    the identity table and _dynamic_trials untouched.
+            pending = set()
+            adopted = []
+            try:
+                for doc in docs:
+                    tid = doc["tid"]
+                    if tid in pending:
+                        raise DuplicateTrial(tid, existing=doc, new=doc)
+                    pending.add(tid)
+                    # _register_tid only rejects tids held by already-stored
+                    # documents; reservations made by new_trial_ids are
+                    # claimed here, and brand-new tids are adopted into the
+                    # table. Track the latter so they can be rolled back if
+                    # the batch turns out to be invalid.
+                    if tid not in self._ids:
+                        adopted.append(tid)
+                    self._register_tid(tid, doc=doc)
+            except DuplicateTrial:
+                for tid in adopted:
+                    self._ids.discard(tid)
+                raise
+            self._dynamic_trials.extend(docs)
+            self._stored_tids.update(rval)
+            return rval
 
     def insert_trial_doc(self, doc):
         """insert trial after error checking
@@ -432,21 +624,38 @@ class Trials:
         Does not refresh. Call self.refresh() for the trial to appear in
         self.specs, self.results, etc.
         """
-        doc = self.assert_valid_trial(SONify(doc))
-        return self._insert_trial_docs([doc])[0]
+        with self._lock:
+            doc = self.assert_valid_trial(SONify(doc))
+            return self._insert_trial_docs([doc])[0]
         # refreshing could be done fast in this base implementation, but with
         # a real DB the steps should be separated.
 
     def insert_trial_docs(self, docs):
         """trials - something like is returned by self.new_trial_docs()"""
-        docs = [self.assert_valid_trial(SONify(doc)) for doc in docs]
-        return self._insert_trial_docs(docs)
+        with self._lock:
+            docs = [self.assert_valid_trial(SONify(doc)) for doc in docs]
+            return self._insert_trial_docs(docs)
 
     def new_trial_ids(self, n):
-        aa = len(self._ids)
-        rval = list(range(aa, aa + n))
-        self._ids.update(rval)
-        return rval
+        """Reserve `n` fresh, never-before-used integer tids.
+
+        Ids come from a strictly monotonic high-water mark rather than from
+        the size of the visible trial list. Identities that failed
+        (JOB_STATE_ERROR) or were cancelled (JOB_STATE_CANCEL) remain in the
+        identity table, so their tids are never re-issued: a retried job
+        always receives a fresh tid whose logs cannot be confused with the
+        failed attempt. The whole reservation is atomic under self._lock,
+        which makes concurrent worker threads receive disjoint id blocks.
+        """
+        if n < 0:
+            raise ValueError("n must be non-negative, got %r" % (n,))
+        with self._lock:
+            aa = self._tid_high_water[0] + 1
+            rval = list(range(aa, aa + n))
+            self._ids.update(rval)
+            if n > 0:
+                self._tid_high_water[0] = aa + n - 1
+            return rval
 
     def new_trial_docs(self, tids, specs, results, miscs):
         assert len(tids) == len(specs) == len(results) == len(miscs)
@@ -494,16 +703,32 @@ class Trials:
         return rval
 
     def delete_all(self):
-        self._dynamic_trials = []
-        self.attachments = {}
-        self.refresh()
+        with self._lock:
+            self._dynamic_trials = []
+            # -- wipe the identity table as well so a fresh experiment starts
+            #    numbering from 0 again, instead of inheriting stale tids.
+            #    In-place mutation keeps any derived view pointing at the same
+            #    identity table / high-water mark.
+            self._ids.clear()
+            self._stored_tids.clear()
+            self._tid_high_water[0] = -1
+            self.attachments = {}
+            self.refresh()
 
-    def count_by_state_synced(self, arg, trials=None):
+    def count_by_state_synced(self, arg, trials=None, include_hidden=False):
         """
         Return trial counts by looking at self._trials
+
+        By default only visible (JOB_VALID_STATES) docs are counted, matching
+        the historical behaviour. Pass ``include_hidden=True`` to count over
+        every stored identity instead, which is how error/cancel trials are
+        reported without polluting completion statistics.
         """
         if trials is None:
-            trials = self._trials
+            if include_hidden:
+                trials = self._all_trials
+            else:
+                trials = self._trials
         if arg in JOB_STATES:
             queue = [doc for doc in trials if doc["state"] == arg]
         elif hasattr(arg, "__iter__"):
@@ -519,14 +744,20 @@ class Trials:
         """
         Return trial counts that count_by_state_synced would return if we
         called refresh() first.
+
+        All stored identities are considered, including error/cancel ones
+        hidden from the visible trials view.
         """
-        if self._exp_key is not None:
-            exp_trials = [
-                tt for tt in self._dynamic_trials if tt["exp_key"] == self._exp_key
-            ]
-        else:
-            exp_trials = self._dynamic_trials
-        return self.count_by_state_synced(arg, trials=exp_trials)
+        with self._lock:
+            if self._exp_key is not None:
+                exp_trials = [
+                    tt for tt in self._dynamic_trials if tt["exp_key"] == self._exp_key
+                ]
+            else:
+                exp_trials = self._dynamic_trials
+            return self.count_by_state_synced(
+                arg, trials=exp_trials, include_hidden=True
+            )
 
     def losses(self, bandit=None):
         if bandit is None:

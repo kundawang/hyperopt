@@ -45,4 +45,22 @@ class InvalidAnnotatedParameter(ValueError):
         self.result = result
 
 
+class DuplicateTrial(ValueError):
+    """A trial document reuses a tid already held by another identity.
+
+    Trial ids are allocated from a monotonic identity table and must never be
+    reused, not even after the original identity failed or was cancelled.
+    """
+
+    def __init__(self, tid, existing=None, new=None):
+        ValueError.__init__(
+            self,
+            f"duplicate trial id {tid!r}: each tid must map to exactly one "
+            "trial identity across all states (new/running/done/error/cancel)",
+        )
+        self.tid = tid
+        self.existing = existing
+        self.new = new
+
+
 # -- flake8 doesn't like blank last line
