@@ -1,3 +1,5 @@
+import pickle
+import tempfile
 import time
 import unittest
 from timeit import default_timer as timer
@@ -16,9 +18,13 @@ from hyperopt import (
     space_eval,
     tpe,
 )
-from hyperopt.base import JOB_STATE_ERROR
+from hyperopt.base import (
+    JOB_STATE_DONE,
+    JOB_STATE_ERROR,
+    JOB_STATE_RUNNING,
+)
 from hyperopt.early_stop import no_progress_loss
-from hyperopt.fmin import generate_trials_to_calculate
+from hyperopt.fmin import generate_trials_to_calculate, load_checkpoint, save_checkpoint
 
 
 def test_quadratic1_rand():
@@ -391,3 +397,280 @@ def test_invalid_annotated_params_space():
 
     with pytest.raises(exceptions.InvalidAnnotatedParameter):
         fmin(objective, space="annotated", algo=tpe.suggest, max_evals=10)
+
+
+# ---------------------------------------------------------------------------
+# Resumable search checkpoints
+#
+# A hard cancellation (KeyboardInterrupt / SIGTERM / process kill) can land
+# while serial_evaluate has already flipped a trial to RUNNING but before any
+# result was submitted. Resuming fmin must then:
+#   * re-queue that interrupted trial exactly once (no replay, no skip),
+#   * keep tids and the sampled configuration order identical to an
+#     uninterrupted run with the same seed,
+#   * persist a definitive terminal state for failures,
+#   * stay compatible with normal completion, max_evals and early stopping.
+# ---------------------------------------------------------------------------
+
+
+SEED = 1234
+MAX_EVALS = 6
+SPACE = hp.uniform("x", -5, 5)
+
+
+def _quadratic(x):
+    return (x - 3.0) ** 2
+
+
+def _reference_history():
+    """Independent, uninterrupted run with the fixed sample."""
+    ref = Trials()
+    fmin(
+        fn=_quadratic,
+        space=SPACE,
+        algo=tpe.suggest,
+        max_evals=MAX_EVALS,
+        trials=ref,
+        rstate=np.random.default_rng(np.random.PCG64(SEED)),
+        show_progressbar=False,
+    )
+    return ref
+
+
+class TestResumableCheckpoint(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.save_file = self.tmpdir.name + "/checkpoint.pkl"
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def _run_until_hard_cancel(self):
+        """Two completions then a hard kill during the third evaluation."""
+        trials = Trials()
+        calls = {"n": 0}
+
+        class HardCancel(BaseException):
+            pass
+
+        def obj(x):
+            calls["n"] += 1
+            if calls["n"] == 3:
+                raise HardCancel("process killed during evaluation #3")
+            return {"loss": _quadratic(x), "status": STATUS_OK}
+
+        with self.assertRaises(HardCancel):
+            fmin(
+                fn=obj,
+                space=SPACE,
+                algo=tpe.suggest,
+                max_evals=MAX_EVALS,
+                trials=trials,
+                rstate=np.random.default_rng(np.random.PCG64(SEED)),
+                show_progressbar=False,
+                trials_save_file=self.save_file,
+            )
+        return trials
+
+    def test_hard_cancel_leaves_running_orphan(self):
+        trials = self._run_until_hard_cancel()
+        states = {t["tid"]: t["state"] for t in trials._dynamic_trials}
+        self.assertEqual(
+            states,
+            {0: JOB_STATE_DONE, 1: JOB_STATE_DONE, 2: JOB_STATE_RUNNING},
+        )
+        # The RUNNING trial never submitted a result.
+        orphan = next(t for t in trials._dynamic_trials if t["tid"] == 2)
+        self.assertNotIn("loss", orphan["result"])
+
+    def test_resume_matches_independent_history(self):
+        ref = _reference_history()
+        trials = self._run_until_hard_cancel()
+
+        # Persist the killed-process view (tid 2 stuck RUNNING) to disk.
+        _, rstate = load_checkpoint(self.save_file)
+        orphan = next(t for t in trials._dynamic_trials if t["tid"] == 2)
+        self.assertEqual(orphan["state"], JOB_STATE_RUNNING)
+        save_checkpoint(trials, rstate, self.save_file)
+
+        # Resume through the public entry point: trials=None restores both
+        # history and rstate from the checkpoint, no in-memory residue.
+        fmin(
+            fn=_quadratic,
+            space=SPACE,
+            algo=tpe.suggest,
+            max_evals=MAX_EVALS,
+            trials=None,
+            show_progressbar=False,
+            trials_save_file=self.save_file,
+        )
+        resumed, resumed_rstate = load_checkpoint(self.save_file)
+        self.assertIsNotNone(resumed_rstate)
+
+        # Same tids and same per-tid sampled configurations as the reference.
+        self.assertEqual(resumed.tids, ref.tids)
+        self.assertEqual(
+            [t["misc"]["vals"] for t in resumed._dynamic_trials],
+            [t["misc"]["vals"] for t in ref._dynamic_trials],
+        )
+        # Same loss order, every value located at the same tid.
+        for t_res, t_ref in zip(resumed._dynamic_trials, ref._dynamic_trials):
+            self.assertEqual(t_res["tid"], t_ref["tid"])
+            self.assertEqual(t_res["state"], JOB_STATE_DONE)
+            self.assertAlmostEqual(
+                t_res["result"]["loss"], t_ref["result"]["loss"], places=12
+            )
+
+    def test_resume_does_not_replay_finished_trials(self):
+        # Hard-cancel fixture already leaves tid 2 as a RUNNING orphan on disk.
+        trials = self._run_until_hard_cancel()
+        _, rstate = load_checkpoint(self.save_file)
+        save_checkpoint(trials, rstate, self.save_file)
+
+        evals = {"n": 0}
+
+        def counting_obj(x):
+            evals["n"] += 1
+            return {"loss": _quadratic(x), "status": STATUS_OK}
+
+        fmin(
+            fn=counting_obj,
+            space=SPACE,
+            algo=tpe.suggest,
+            max_evals=MAX_EVALS,
+            trials=None,
+            show_progressbar=False,
+            trials_save_file=self.save_file,
+        )
+        # Only the four unfinished trials (tids 2,3,4,5) are evaluated;
+        # the two already-completed trials (0,1) are never replayed.
+        self.assertEqual(evals["n"], 4)
+        resumed, _ = load_checkpoint(self.save_file)
+        self.assertEqual(
+            sorted(t["tid"] for t in resumed._dynamic_trials), [0, 1, 2, 3, 4, 5]
+        )
+        self.assertTrue(
+            all(t["state"] == JOB_STATE_DONE for t in resumed._dynamic_trials)
+        )
+
+    def test_failure_keeps_slot_and_tids_never_collide(self):
+        ref = _reference_history()
+        trials = self._run_until_hard_cancel()
+        _, rstate = load_checkpoint(self.save_file)
+        save_checkpoint(trials, rstate, self.save_file)
+
+        calls = {"n": 0}
+
+        class Boom(Exception):
+            pass
+
+        def failing_obj(x):
+            calls["n"] += 1
+            if calls["n"] == 2:  # tid 3 fails
+                raise Boom("objective failure")
+            return {"loss": _quadratic(x), "status": STATUS_OK}
+
+        fmin(
+            fn=failing_obj,
+            space=SPACE,
+            algo=tpe.suggest,
+            max_evals=MAX_EVALS,
+            trials=None,
+            catch_eval_exceptions=True,
+            show_progressbar=False,
+            trials_save_file=self.save_file,
+        )
+        resumed, _ = load_checkpoint(self.save_file)
+        states = {t["tid"]: t["state"] for t in resumed._dynamic_trials}
+        # No duplicate tids; the failure occupies tid 3 and is terminal.
+        self.assertEqual(sorted(states), [0, 1, 2, 3, 4, 5])
+        self.assertEqual(states[3], JOB_STATE_ERROR)
+        self.assertEqual(
+            [tid for tid, s in states.items() if s == JOB_STATE_DONE],
+            [0, 1, 2, 4, 5],
+        )
+        # Completed trials still match the independent history tid-by-tid.
+        ref_loss = {t["tid"]: t["result"]["loss"] for t in ref._dynamic_trials}
+        for t in resumed._dynamic_trials:
+            if t["state"] == JOB_STATE_DONE:
+                self.assertAlmostEqual(
+                    t["result"]["loss"], ref_loss[t["tid"]], places=12
+                )
+        # Nothing left in an unfinished state.
+        self.assertTrue(
+            all(s in (JOB_STATE_DONE, JOB_STATE_ERROR) for s in states.values())
+        )
+
+    def test_checkpoint_roundtrip_persists_rstate(self):
+        self._run_until_hard_cancel()
+        trials, rstate = load_checkpoint(self.save_file)
+        self.assertIsNotNone(rstate)
+        # rstate is a live, usable numpy Generator with advancing state.
+        a = rstate.integers(2**31 - 1)
+        b = rstate.integers(2**31 - 1)
+        self.assertNotEqual(a, b)
+        # Re-saving then re-loading preserves the trials states.
+        save_checkpoint(trials, rstate, self.save_file)
+        again, again_rstate = load_checkpoint(self.save_file)
+        self.assertEqual(
+            [t["state"] for t in again._dynamic_trials],
+            [t["state"] for t in trials._dynamic_trials],
+        )
+        self.assertIsNotNone(again_rstate)
+
+    def test_legacy_bare_trials_checkpoint_loads(self):
+        # Older hyperopt releases pickled only the Trials object.
+        legacy = Trials()
+        with open(self.save_file, "wb") as f:
+            pickle.dump(legacy, f)
+        loaded_trials, loaded_rstate = load_checkpoint(self.save_file)
+        self.assertIsInstance(loaded_trials, Trials)
+        self.assertIsNone(loaded_rstate)
+
+    def test_normal_completion_and_max_evals_unchanged(self):
+        # Plain run with a save file still terminates exactly at max_evals.
+        trials = Trials()
+        fmin(
+            fn=_quadratic,
+            space=SPACE,
+            algo=tpe.suggest,
+            max_evals=4,
+            trials=trials,
+            rstate=np.random.default_rng(np.random.PCG64(SEED)),
+            show_progressbar=False,
+            trials_save_file=self.save_file,
+        )
+        self.assertEqual(len(trials), 4)
+        on_disk, _ = load_checkpoint(self.save_file)
+        self.assertEqual(len(on_disk), 4)
+        self.assertTrue(
+            all(t["state"] == JOB_STATE_DONE for t in on_disk._dynamic_trials)
+        )
+
+    def test_early_stop_entrypoint_remains_compatible(self):
+        trials = Trials()
+
+        def stop(trial, count=0):
+            return count + 1 >= 3, [count + 1]
+
+        fmin(
+            fn=_quadratic,
+            space=SPACE,
+            algo=rand.suggest,
+            max_evals=10,
+            trials=trials,
+            early_stop_fn=stop,
+            show_progressbar=False,
+            trials_save_file=self.save_file,
+        )
+        self.assertEqual(len(trials), 3)
+        on_disk, _ = load_checkpoint(self.save_file)
+        self.assertEqual(len(on_disk), 3)
+
+    def test_repeated_fixed_sample_is_deterministic(self):
+        first = _reference_history()
+        second = _reference_history()
+        self.assertEqual(first.tids, second.tids)
+        for a, b in zip(first._dynamic_trials, second._dynamic_trials):
+            self.assertEqual(a["misc"]["vals"], b["misc"]["vals"])
+            self.assertAlmostEqual(a["result"]["loss"], b["result"]["loss"], places=12)

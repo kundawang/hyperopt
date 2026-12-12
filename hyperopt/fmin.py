@@ -3,6 +3,7 @@ import inspect
 import logging
 import os
 import sys
+import tempfile
 import time
 from timeit import default_timer as timer
 
@@ -25,6 +26,54 @@ except Exception as e:
         'cloudpickle" for enhanced pickling support.'
     )
     import pickle as pickler
+
+
+# -- On-disk checkpoint format ---------------------------------------------
+# A checkpoint stores both the Trials history and the random generator state
+# (rstate), so a resumed search continues the exact same stochastic stream
+# instead of restarting it. New checkpoints are written as a versioned dict;
+# checkpoints written by older hyperopt releases are bare Trials objects and
+# remain loadable for backward compatibility.
+CHECKPOINT_FORMAT_VERSION = 1
+
+
+def save_checkpoint(trials, rstate, save_file):
+    """Atomically write a versioned (trials, rstate) checkpoint to disk."""
+    save_dir = os.path.dirname(os.path.abspath(save_file))
+    fd, tmp_path = tempfile.mkstemp(prefix=".hyperopt-checkpoint-", dir=save_dir)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            pickler.dump(
+                {
+                    "version": CHECKPOINT_FORMAT_VERSION,
+                    "trials": trials,
+                    "rstate": rstate,
+                },
+                f,
+            )
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, save_file)
+    except BaseException:
+        # -- never leave a temp file behind on failure
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def load_checkpoint(save_file):
+    """Load a checkpoint, returning ``(trials, rstate_or_None)``.
+
+    Accepts both the versioned dict format and legacy bare Trials pickles.
+    """
+    with open(save_file, "rb") as f:
+        payload = pickler.load(f)
+    if isinstance(payload, dict) and "trials" in payload:
+        return payload["trials"], payload.get("rstate")
+    # -- legacy checkpoint: only the Trials object was persisted
+    return payload, None
 
 
 def generate_trial(tid, space):
@@ -161,6 +210,57 @@ class FMinIter:
             pickler.loads(msg)
             trials.attachments["FMinIter_Domain"] = msg
 
+    def _requeue_interrupted_trials(self):
+        """Requeue trials left in RUNNING by an interrupted serial run.
+
+        In serial (synchronous) mode ``serial_evaluate`` flips a NEW trial to
+        RUNNING immediately before invoking the objective. A hard
+        cancellation (e.g. KeyboardInterrupt, process kill, SIGTERM) arriving
+        during that evaluation leaves the trial document stuck in RUNNING:
+        no result was ever submitted, so the evaluation never happened.
+
+        On resume such a trial must be evaluated exactly once again. Resetting
+        its state back to NEW makes ``serial_evaluate`` pick it up while
+        leaving its tid and sampled configuration untouched, so the resumed
+        run reproduces the independent, uninterrupted history (same tids and
+        loss order) instead of skipping the trial or counting it as finished.
+
+        Asynchronous backends (Spark/IPython/Mongo) own genuine in-flight
+        RUNNING jobs with live workers, so they are intentionally excluded.
+        """
+        if self.asynchronous:
+            return
+        requeued = []
+        for trial in self.trials._dynamic_trials:
+            if trial["state"] == base.JOB_STATE_RUNNING:
+                trial["state"] = base.JOB_STATE_NEW
+                # The previous attempt never produced a result.
+                trial["result"] = {"status": base.STATUS_NEW}
+                trial["owner"] = None
+                trial["book_time"] = None
+                trial["refresh_time"] = None
+                requeued.append(trial["tid"])
+        if requeued:
+            logger.info(
+                "Resuming search: re-queuing %d interrupted trial(s) "
+                "with no submitted result: %s",
+                len(requeued),
+                requeued,
+            )
+            self.trials.refresh()
+
+    def _save_checkpoint(self):
+        """Persist the current trials and rstate to ``trials_save_file``.
+
+        Writing to a temporary file in the same directory and then replacing
+        the destination guarantees that a crash mid-write leaves either the
+        previous, intact checkpoint or the new one -- never a truncated file
+        that would fail to unpickle on resume.
+        """
+        if self.trials_save_file == "":
+            return
+        save_checkpoint(self.trials, self.rstate, self.trials_save_file)
+
     def serial_evaluate(self, N=-1):
         for trial in self.trials._dynamic_trials:
             if trial["state"] == base.JOB_STATE_NEW:
@@ -182,7 +282,14 @@ class FMinIter:
                         #    will be removed from self.trials.trials
                         #    by this refresh call.
                         self.trials.refresh()
+                        # -- persist the definitive ERROR checkpoint before the
+                        #    exception unwinds, so a resume sees a terminal
+                        #    state instead of re-running the failed trial.
+                        self._save_checkpoint()
                         raise
+                    # -- when exceptions are caught, make the terminal ERROR
+                    #    state durable before the next trial is evaluated.
+                    self._save_checkpoint()
                 else:
                     trial["state"] = base.JOB_STATE_DONE
                     trial["result"] = result
@@ -245,6 +352,9 @@ class FMinIter:
 
         stopped = False
         initial_n_done = get_n_done()
+        # -- Recover from an interrupted previous run: trials stuck in
+        #    RUNNING with no submitted result are re-queued exactly once.
+        self._requeue_interrupted_trials()
         with self.progress_callback(
             initial=initial_n_done, total=self.max_evals
         ) as progress_ctx:
@@ -280,6 +390,11 @@ class FMinIter:
                         self.trials.refresh()
                         n_queued += len(new_trials)
                         qlen = get_queue_len()
+                        # -- checkpoint the scheduled (NEW) trials before any
+                        #    evaluation starts, so a hard cancellation inside
+                        #    the objective still leaves a complete, loadable
+                        #    checkpoint with no missing or duplicated trials.
+                        self._save_checkpoint()
                     else:
                         stopped = True
                         break
@@ -295,8 +410,7 @@ class FMinIter:
                     self.serial_evaluate()
 
                 self.trials.refresh()
-                if self.trials_save_file != "":
-                    pickler.dump(self.trials, open(self.trials_save_file, "wb"))
+                self._save_checkpoint()
                 if self.early_stop_fn is not None:
                     stop, kwargs = self.early_stop_fn(
                         self.trials, *self.early_stop_args
@@ -485,9 +599,19 @@ def fmin(
         Default None.
 
     trials_save_file: str, default ""
-        Optional file name to save the trials object to every iteration.
-        If specified and the file already exists, will load from this file when
-        trials=None instead of creating a new base.Trials object
+        Optional file name used to checkpoint the search after every
+        iteration. The checkpoint stores both the trials history and the
+        random generator state (rstate), and is written atomically, so an
+        interrupted write can never corrupt it.
+
+        If specified and the file already exists, it is loaded when
+        trials=None instead of creating a new base.Trials object. Resuming
+        this way continues the same random stream, and any trial left in
+        RUNNING by a hard cancellation (which never submitted a result) is
+        re-queued and evaluated exactly once again, reproducing the
+        uninterrupted history. Already completed trials are never replayed.
+        Checkpoints written by older hyperopt releases (a bare Trials
+        pickle) remain loadable.
 
     Returns
     -------
@@ -505,7 +629,12 @@ def fmin(
     if max_evals is None:
         max_evals = sys.maxsize
 
-    if rstate is None:
+    # -- rstate may instead be restored from a checkpoint below; only build a
+    #    fresh one up front so it is always defined. Remember whether the
+    #    caller supplied one explicitly: explicit rstate wins over checkpoint.
+    rstate_explicit = rstate is not None
+    checkpoint_rstate = None
+    if not rstate_explicit:
         env_rseed = os.environ.get("HYPEROPT_FMIN_SEED", "")
         if env_rseed:
             rstate = np.random.default_rng(int(env_rseed))
@@ -552,7 +681,12 @@ def fmin(
 
     if trials is None:
         if os.path.exists(trials_save_file):
-            trials = pickler.load(open(trials_save_file, "rb"))
+            trials, checkpoint_rstate = load_checkpoint(trials_save_file)
+            if checkpoint_rstate is not None and not rstate_explicit:
+                # -- continue the exact random stream recorded by the previous
+                #    run, so resumed trials match an uninterrupted history.
+                #    An explicitly supplied rstate always takes precedence.
+                rstate = checkpoint_rstate
         elif points_to_evaluate is None:
             trials = base.Trials()
         else:

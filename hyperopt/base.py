@@ -443,8 +443,18 @@ class Trials:
         return self._insert_trial_docs(docs)
 
     def new_trial_ids(self, n):
-        aa = len(self._ids)
-        rval = list(range(aa, aa + n))
+        # -- tids must be unique across *all* trial documents, including
+        #    ERROR/CANCEL trials that refresh() filters out of self._trials
+        #    and therefore out of self._ids. Basing the counter only on
+        #    self._ids would re-issue a tid belonging to a failed trial when
+        #    a search is resumed from a checkpoint, producing duplicate tids
+        #    and a history that no longer matches an uninterrupted run.
+        used = self._ids.union(t["tid"] for t in self._dynamic_trials)
+        if used:
+            next_id = max(used) + 1
+        else:
+            next_id = 0
+        rval = list(range(next_id, next_id + n))
         self._ids.update(rval)
         return rval
 
