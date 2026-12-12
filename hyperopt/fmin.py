@@ -3,6 +3,7 @@ import inspect
 import logging
 import os
 import sys
+import tempfile
 import time
 from timeit import default_timer as timer
 
@@ -25,6 +26,58 @@ except Exception as e:
         'cloudpickle" for enhanced pickling support.'
     )
     import pickle as pickler
+
+
+# -- On-disk checkpoint format ---------------------------------------------
+# A checkpoint stores both the Trials history and the random generator state
+# (rstate), so a resumed search continues the exact same deterministic seed
+# stream instead of restarting from an entropy-seeded generator. New
+# checkpoints are versioned dicts; checkpoints written by older hyperopt
+# releases are bare Trials pickles and remain loadable.
+CHECKPOINT_FORMAT_VERSION = 1
+
+
+def save_checkpoint(trials, rstate, save_file):
+    """Atomically write a versioned ``{"trials", "rstate"}`` checkpoint.
+
+    Writing to a temporary file in the destination directory and replacing
+    the target guarantees a crash mid-write leaves either the previous
+    intact checkpoint or the new one -- never a truncated pickle.
+    """
+    save_dir = os.path.dirname(os.path.abspath(save_file))
+    fd, tmp_path = tempfile.mkstemp(prefix=".hyperopt-checkpoint-", dir=save_dir)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            pickler.dump(
+                {
+                    "version": CHECKPOINT_FORMAT_VERSION,
+                    "trials": trials,
+                    "rstate": rstate,
+                },
+                f,
+            )
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, save_file)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def load_checkpoint(save_file):
+    """Load a checkpoint, returning ``(trials, rstate_or_None)``.
+
+    Accepts the versioned dict format and legacy bare ``Trials`` pickles
+    (for which no rstate was persisted).
+    """
+    with open(save_file, "rb") as f:
+        payload = pickler.load(f)
+    if isinstance(payload, dict) and "trials" in payload:
+        return payload["trials"], payload.get("rstate")
+    return payload, None
 
 
 def generate_trial(tid, space):
@@ -161,6 +214,12 @@ class FMinIter:
             pickler.loads(msg)
             trials.attachments["FMinIter_Domain"] = msg
 
+    def _save_checkpoint(self):
+        """Persist trials + rstate to ``trials_save_file`` (no-op if unset)."""
+        if self.trials_save_file == "":
+            return
+        save_checkpoint(self.trials, self.rstate, self.trials_save_file)
+
     def serial_evaluate(self, N=-1):
         for trial in self.trials._dynamic_trials:
             if trial["state"] == base.JOB_STATE_NEW:
@@ -177,6 +236,11 @@ class FMinIter:
                     trial["state"] = base.JOB_STATE_ERROR
                     trial["misc"]["error"] = (str(type(e)), str(e))
                     trial["refresh_time"] = coarse_utcnow()
+                    # -- make the terminal ERROR state (and the current random
+                    #    stream position) durable before the exception unwinds,
+                    #    so a resume never loses the failed slot or re-draws
+                    #    the seed sequence.
+                    self._save_checkpoint()
                     if not self.catch_eval_exceptions:
                         # -- JOB_STATE_ERROR means this trial
                         #    will be removed from self.trials.trials
@@ -295,8 +359,9 @@ class FMinIter:
                     self.serial_evaluate()
 
                 self.trials.refresh()
-                if self.trials_save_file != "":
-                    pickler.dump(self.trials, open(self.trials_save_file, "wb"))
+                # -- atomic versioned checkpoint carrying trials AND rstate,
+                #    so a later process resumes the same deterministic stream.
+                self._save_checkpoint()
                 if self.early_stop_fn is not None:
                     stop, kwargs = self.early_stop_fn(
                         self.trials, *self.early_stop_args
@@ -485,9 +550,14 @@ def fmin(
         Default None.
 
     trials_save_file: str, default ""
-        Optional file name to save the trials object to every iteration.
-        If specified and the file already exists, will load from this file when
-        trials=None instead of creating a new base.Trials object
+        Optional file name used to checkpoint the search after every
+        iteration. The checkpoint is written atomically as a versioned dict
+        containing both the ``Trials`` history and the current ``rstate``, so
+        if the file already exists and ``trials=None`` the run resumes the
+        same random stream instead of restarting it. Checkpoints written by
+        older hyperopt releases (a bare ``Trials`` pickle) remain loadable;
+        an explicitly supplied ``rstate`` always takes precedence over the
+        checkpointed one.
 
     Returns
     -------
@@ -505,6 +575,10 @@ def fmin(
     if max_evals is None:
         max_evals = sys.maxsize
 
+    # -- Remember whether the caller supplied an rstate explicitly: an
+    #    explicit generator always wins over the rstate recorded in a
+    #    checkpoint; otherwise the checkpoint stream is restored below.
+    rstate_explicit = rstate is not None
     if rstate is None:
         env_rseed = os.environ.get("HYPEROPT_FMIN_SEED", "")
         if env_rseed:
@@ -552,7 +626,11 @@ def fmin(
 
     if trials is None:
         if os.path.exists(trials_save_file):
-            trials = pickler.load(open(trials_save_file, "rb"))
+            trials, checkpoint_rstate = load_checkpoint(trials_save_file)
+            if checkpoint_rstate is not None and not rstate_explicit:
+                # -- continue the exact random stream recorded by the previous
+                #    run, so resumed samples match an uninterrupted history.
+                rstate = checkpoint_rstate
         elif points_to_evaluate is None:
             trials = base.Trials()
         else:

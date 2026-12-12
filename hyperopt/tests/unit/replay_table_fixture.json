@@ -1,0 +1,279 @@
+{
+  "format": "hyperopt-replay-independent-table/v1",
+  "seed": 590059,
+  "n_tasks": 10,
+  "task_seed_derivation": "task_seeds[i] = sequential np.random.default_rng(seed).integers(2147483647) scalar draws in index order",
+  "sampling_primitive": "hyperopt.rand.suggest (pristine baseline 68d4d58)",
+  "fail_at": [
+    2,
+    7
+  ],
+  "required_elements": [
+    "choice",
+    "nested_choice",
+    "zero_probability_branches",
+    "continuous_parameters"
+  ],
+  "tasks": [
+    {
+      "index": 0,
+      "rng_seed": 1828046365,
+      "vals": {
+        "alpha": null,
+        "also_dead": null,
+        "dead": null,
+        "global_x": -3.917008859936557,
+        "inner": null,
+        "lr": null,
+        "mode": 2,
+        "sigma": 1.73828210600219,
+        "wd": null,
+        "weighted": null
+      },
+      "config": {
+        "global_x": -3.917008859936557,
+        "mode": {
+          "kind": "plain",
+          "sigma": 1.73828210600219
+        }
+      },
+      "failure": null
+    },
+    {
+      "index": 1,
+      "rng_seed": 565275345,
+      "vals": {
+        "alpha": null,
+        "also_dead": null,
+        "dead": null,
+        "global_x": 1.1818740721672603,
+        "inner": null,
+        "lr": null,
+        "mode": 2,
+        "sigma": -0.27680336526527505,
+        "wd": null,
+        "weighted": null
+      },
+      "config": {
+        "global_x": 1.1818740721672603,
+        "mode": {
+          "kind": "plain",
+          "sigma": -0.27680336526527505
+        }
+      },
+      "failure": null
+    },
+    {
+      "index": 2,
+      "rng_seed": 1562730068,
+      "vals": {
+        "alpha": null,
+        "also_dead": null,
+        "dead": null,
+        "global_x": 1.2512138988625443,
+        "inner": 0,
+        "lr": 0.5313790990007432,
+        "mode": 0,
+        "sigma": null,
+        "wd": null,
+        "weighted": null
+      },
+      "config": {
+        "global_x": 1.2512138988625443,
+        "mode": {
+          "branch": {
+            "lr": 0.5313790990007432
+          },
+          "kind": "nested"
+        }
+      },
+      "failure": {
+        "type": "TableAdjudicatedFailure",
+        "message": "independent table designates failure at task 2"
+      }
+    },
+    {
+      "index": 3,
+      "rng_seed": 1698011216,
+      "vals": {
+        "alpha": null,
+        "also_dead": null,
+        "dead": null,
+        "global_x": -0.7992996313374237,
+        "inner": null,
+        "lr": null,
+        "mode": 2,
+        "sigma": -0.7806909830688811,
+        "wd": null,
+        "weighted": null
+      },
+      "config": {
+        "global_x": -0.7992996313374237,
+        "mode": {
+          "kind": "plain",
+          "sigma": -0.7806909830688811
+        }
+      },
+      "failure": null
+    },
+    {
+      "index": 4,
+      "rng_seed": 1414360016,
+      "vals": {
+        "alpha": null,
+        "also_dead": null,
+        "dead": null,
+        "global_x": -4.433346521461198,
+        "inner": 1,
+        "lr": null,
+        "mode": 0,
+        "sigma": null,
+        "wd": 10.049831495257834,
+        "weighted": null
+      },
+      "config": {
+        "global_x": -4.433346521461198,
+        "mode": {
+          "branch": {
+            "wd": 10.049831495257834
+          },
+          "kind": "nested"
+        }
+      },
+      "failure": null
+    },
+    {
+      "index": 5,
+      "rng_seed": 1562344412,
+      "vals": {
+        "alpha": -0.7909384368474597,
+        "also_dead": null,
+        "dead": null,
+        "global_x": -2.0902559582541724,
+        "inner": null,
+        "lr": null,
+        "mode": 1,
+        "sigma": null,
+        "wd": null,
+        "weighted": 2
+      },
+      "config": {
+        "global_x": -2.0902559582541724,
+        "mode": {
+          "branch": {
+            "alpha": -0.7909384368474597
+          },
+          "kind": "zero_prob"
+        }
+      },
+      "failure": null
+    },
+    {
+      "index": 6,
+      "rng_seed": 1936529862,
+      "vals": {
+        "alpha": null,
+        "also_dead": null,
+        "dead": null,
+        "global_x": 2.597691402987091,
+        "inner": 0,
+        "lr": 0.7577169128234523,
+        "mode": 0,
+        "sigma": null,
+        "wd": null,
+        "weighted": null
+      },
+      "config": {
+        "global_x": 2.597691402987091,
+        "mode": {
+          "branch": {
+            "lr": 0.7577169128234523
+          },
+          "kind": "nested"
+        }
+      },
+      "failure": null
+    },
+    {
+      "index": 7,
+      "rng_seed": 620244432,
+      "vals": {
+        "alpha": null,
+        "also_dead": null,
+        "dead": null,
+        "global_x": -3.720056415319688,
+        "inner": 0,
+        "lr": 0.42167966532665235,
+        "mode": 0,
+        "sigma": null,
+        "wd": null,
+        "weighted": null
+      },
+      "config": {
+        "global_x": -3.720056415319688,
+        "mode": {
+          "branch": {
+            "lr": 0.42167966532665235
+          },
+          "kind": "nested"
+        }
+      },
+      "failure": {
+        "type": "TableAdjudicatedFailure",
+        "message": "independent table designates failure at task 7"
+      }
+    },
+    {
+      "index": 8,
+      "rng_seed": 332370617,
+      "vals": {
+        "alpha": null,
+        "also_dead": null,
+        "dead": null,
+        "global_x": -0.616801250144972,
+        "inner": 0,
+        "lr": 0.5586816476134382,
+        "mode": 0,
+        "sigma": null,
+        "wd": null,
+        "weighted": null
+      },
+      "config": {
+        "global_x": -0.616801250144972,
+        "mode": {
+          "branch": {
+            "lr": 0.5586816476134382
+          },
+          "kind": "nested"
+        }
+      },
+      "failure": null
+    },
+    {
+      "index": 9,
+      "rng_seed": 1984877470,
+      "vals": {
+        "alpha": null,
+        "also_dead": null,
+        "dead": null,
+        "global_x": 2.001408840688975,
+        "inner": 0,
+        "lr": 0.5298971743690042,
+        "mode": 0,
+        "sigma": null,
+        "wd": null,
+        "weighted": null
+      },
+      "config": {
+        "global_x": 2.001408840688975,
+        "mode": {
+          "branch": {
+            "lr": 0.5298971743690042
+          },
+          "kind": "nested"
+        }
+      },
+      "failure": null
+    }
+  ]
+}
