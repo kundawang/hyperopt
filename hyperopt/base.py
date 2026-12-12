@@ -25,6 +25,7 @@ import datetime
 import logging
 import numbers
 import sys
+import threading
 
 import numpy as np
 
@@ -40,9 +41,12 @@ from . import pyll
 from .exceptions import (
     AllTrialsFailed,
     DuplicateLabel,
+    DuplicateTrial,
+    IncompleteTrial,
     InvalidLoss,
     InvalidResultStatus,
     InvalidTrial,
+    TrialBatchAborted,
 )
 from .pyll.stochastic import recursive_set_rng_kwarg
 from .utils import pmin_sampled, use_obj_for_literal_in_memo
@@ -109,6 +113,72 @@ TRIAL_KEYS = [
 ]
 
 TRIAL_MISC_KEYS = ["tid", "cmd", "idxs", "vals"]
+
+
+#: Batch recovery lifecycle states (see Trials.recover_trial_docs)
+BATCH_STATE_COMPLETED = "completed"
+BATCH_STATE_STOPPED = "stopped"
+BATCH_STATE_FAILED = "failed"
+BATCH_STATES = (
+    BATCH_STATE_COMPLETED,
+    BATCH_STATE_STOPPED,
+    BATCH_STATE_FAILED,
+)
+
+
+class BatchRecoveryResult:
+    """Outcome of an atomic offline trial-recovery batch.
+
+    Attributes
+    ----------
+    state : str
+        One of :data:`BATCH_STATES`:
+
+        * ``"completed"`` -- every submitted trial was validated and the whole
+          batch became visible together (all-or-nothing commit).
+        * ``"stopped"`` -- the submission was empty, so nothing was done.
+        * ``"failed"`` -- validation rejected the batch; no trial from the
+          batch was published and the store is byte-for-byte unchanged.
+    submitted : int
+        Number of trial documents handed to the recovery call.
+    inserted : int
+        Number of trial documents actually published (``submitted`` on
+        completion, ``0`` otherwise).
+    tids : list
+        Trial ids of the published docs, in submission order (empty when the
+        batch did not complete).
+    error : Exception or None
+        The original validation error when ``state == "failed"``. Its message
+        identifies the offending batch position and tid, so a failed batch can
+        be located and corrected before retrying.
+    errors : list
+        All collected validation problems as
+        ``(batch_index, tid_or_None, message)`` tuples.
+    """
+
+    __slots__ = ("state", "submitted", "inserted", "tids", "error", "errors")
+
+    def __init__(
+        self, state, submitted, inserted=0, tids=None, error=None, errors=None
+    ):
+        assert state in BATCH_STATES
+        self.state = state
+        self.submitted = submitted
+        self.inserted = inserted
+        self.tids = list(tids or [])
+        self.error = error
+        self.errors = list(errors or [])
+
+    @property
+    def ok(self):
+        return self.state == BATCH_STATE_COMPLETED
+
+    def __repr__(self):
+        return (
+            f"BatchRecoveryResult(state={self.state!r}, "
+            f"submitted={self.submitted}, inserted={self.inserted}, "
+            f"tids={self.tids!r})"
+        )
 
 
 def _all_same(*args):
@@ -288,6 +358,10 @@ class Trials:
         self._dynamic_trials = []
         self._exp_key = exp_key
         self.attachments = {}
+        # Re-entrant so batch recovery can call the locked single-doc API
+        # without self-deadlocking. Views deliberately share this lock so a
+        # view and its parent Trials can never observe a half-written batch.
+        self._lock = threading.RLock()
         if refresh:
             self.refresh()
 
@@ -297,9 +371,22 @@ class Trials:
         rval._ids = self._ids
         rval._dynamic_trials = self._dynamic_trials
         rval.attachments = self.attachments
+        rval._lock = self._lock
         if refresh:
             rval.refresh()
         return rval
+
+    def __getstate__(self):
+        # Locks are not picklable; each unpickled store gets a fresh one.
+        state = self.__dict__.copy()
+        state.pop("_lock", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        # Backwards compatibility: pickles written before the batch lock
+        # existed simply have no such attribute.
+        self._lock = threading.RLock()
 
     def aname(self, trial, name):
         return "ATTACH::{}::{}".format(trial["tid"], name)
@@ -349,17 +436,21 @@ class Trials:
 
     def refresh(self):
         # In MongoTrials, this method fetches from database
-        if self._exp_key is None:
-            self._trials = [
-                tt for tt in self._dynamic_trials if tt["state"] in JOB_VALID_STATES
-            ]
-        else:
-            self._trials = [
-                tt
-                for tt in self._dynamic_trials
-                if (tt["state"] in JOB_VALID_STATES and tt["exp_key"] == self._exp_key)
-            ]
-        self._ids.update([tt["tid"] for tt in self._trials])
+        with self._lock:
+            if self._exp_key is None:
+                self._trials = [
+                    tt for tt in self._dynamic_trials if tt["state"] in JOB_VALID_STATES
+                ]
+            else:
+                self._trials = [
+                    tt
+                    for tt in self._dynamic_trials
+                    if (
+                        tt["state"] in JOB_VALID_STATES
+                        and tt["exp_key"] == self._exp_key
+                    )
+                ]
+            self._ids.update([tt["tid"] for tt in self._trials])
 
     @property
     def trials(self):
@@ -420,6 +511,95 @@ class Trials:
         # XXX how to assert that tids are unique?
         return trial
 
+    def _assert_finished_result_complete(self, trial, batch_index):
+        """Offline-history rule: a finished trial must carry a usable result."""
+        result = trial.get("result")
+        if not hasattr(result, "keys"):
+            raise IncompleteTrial(
+                "trial at batch index %d has no result mapping" % batch_index,
+                trial,
+                batch_index=batch_index,
+            )
+        status = result.get("status")
+        if status is not None and status not in STATUS_STRINGS:
+            raise IncompleteTrial(
+                "trial at batch index %d has unknown result status %r"
+                % (batch_index, status),
+                trial,
+                batch_index=batch_index,
+            )
+        if trial["state"] == JOB_STATE_DONE and status == STATUS_OK:
+            loss = result.get("loss")
+            if loss is None:
+                raise IncompleteTrial(
+                    "trial at batch index %d (tid=%r) is finished with status "
+                    "'ok' but is missing a loss" % (batch_index, trial["tid"]),
+                    trial,
+                    batch_index=batch_index,
+                )
+
+    def _validate_recovery_batch(self, docs):
+        """Validate a whole batch before any of it becomes visible.
+
+        Every structural problem is collected so a single failed attempt
+        reports every bad document, but duplicate ids short-circuit: a batch
+        whose ids are ambiguous can never be committed safely.
+        """
+        errors = []
+        validated = []
+        seen_tids = {}
+        for index, doc in enumerate(docs):
+            tid = doc.get("tid") if hasattr(doc, "get") else None
+            try:
+                valid = self.assert_valid_trial(SONify(doc))
+            except InvalidTrial as exc:
+                errors.append((index, tid, str(exc)))
+                continue
+            if tid in seen_tids:
+                dup = DuplicateTrial(
+                    tid, batch_index=index, existing_index=seen_tids[tid]
+                )
+                errors.append((index, tid, str(dup)))
+                continue
+            seen_tids[tid] = index
+            try:
+                self._assert_finished_result_complete(valid, index)
+            except IncompleteTrial as exc:
+                errors.append((index, tid, str(exc)))
+                continue
+            validated.append(valid)
+
+        if errors:
+            first_index, first_tid, first_message = errors[0]
+            raise TrialBatchAborted(
+                "trial recovery batch rejected: %d invalid trial(s) in a "
+                "submission of %d; first error at batch index %d (tid=%r): %s"
+                % (len(errors), len(docs), first_index, first_tid, first_message),
+                errors=errors,
+            )
+
+        # Duplicates against trials already stored are checked only after the
+        # batch itself is known to be internally consistent.
+        existing = self._existing_tids()
+        for index, doc in enumerate(validated):
+            tid = doc["tid"]
+            if tid in existing:
+                raise TrialBatchAborted(
+                    "trial recovery batch rejected: tid %r at batch index %d "
+                    "already exists in the Trials store; nothing was inserted"
+                    % (tid, index),
+                    errors=[(index, tid, str(DuplicateTrial(tid, batch_index=index)))],
+                )
+        return validated
+
+    def _existing_tids(self):
+        """Set of tids already present in the backing store.
+
+        Subclasses with a real database (e.g. MongoTrials) override this to
+        query the database rather than an in-memory list.
+        """
+        return {tt["tid"] for tt in self._dynamic_trials}
+
     def _insert_trial_docs(self, docs):
         """insert with no error checking"""
         rval = [doc["tid"] for doc in docs]
@@ -432,21 +612,82 @@ class Trials:
         Does not refresh. Call self.refresh() for the trial to appear in
         self.specs, self.results, etc.
         """
-        doc = self.assert_valid_trial(SONify(doc))
-        return self._insert_trial_docs([doc])[0]
+        with self._lock:
+            doc = self.assert_valid_trial(SONify(doc))
+            return self._insert_trial_docs([doc])[0]
         # refreshing could be done fast in this base implementation, but with
         # a real DB the steps should be separated.
 
     def insert_trial_docs(self, docs):
-        """trials - something like is returned by self.new_trial_docs()"""
-        docs = [self.assert_valid_trial(SONify(doc)) for doc in docs]
-        return self._insert_trial_docs(docs)
+        """trials - something like is returned by self.new_trial_docs()
+
+        The whole list is validated before anything is stored, so a malformed
+        document can no longer leave the valid prefix behind in the store.
+        """
+        with self._lock:
+            validated = [self.assert_valid_trial(SONify(doc)) for doc in docs]
+            return self._insert_trial_docs(validated)
+
+    def recover_trial_docs(self, docs, refresh=True):
+        """Atomically recover a batch of historical/offline trial documents.
+
+        The batch obeys all-or-nothing semantics: every document is validated
+        (structure, unique ids both inside the batch and against trials already
+        stored, and a usable result for finished trials) *before* any document
+        is published. On failure the store keeps its previous trial count,
+        trial ids and best loss, and a :class:`TrialBatchAborted` is raised
+        carrying the locatable per-document errors -- fixing the documents and
+        retrying the same batch therefore cannot create duplicate or
+        renumbered trials.
+
+        On success the full batch becomes visible in a single critical section,
+        so concurrent readers (including :class:`Trials` views and other
+        threads) can only observe the store without the batch or with the
+        complete batch, never a prefix of it.
+
+        Parameters
+        ----------
+        docs : list of dict
+            Historical trial documents in the same shape as
+            :meth:`new_trial_docs` output.
+        refresh : bool, default True
+            Refresh the Trials view once the batch is committed so the new
+            trials are immediately visible in ``self.trials``,
+            ``self.results`` and the summary properties.
+
+        Returns
+        -------
+        BatchRecoveryResult
+            Locatable lifecycle outcome: ``completed`` with the committed
+            tids, ``stopped`` for an empty submission, or ``failed`` (the
+            method also raises in that case) with the validation errors.
+        """
+        submitted = len(docs)
+        if submitted == 0:
+            return BatchRecoveryResult(BATCH_STATE_STOPPED, submitted=0)
+        with self._lock:
+            try:
+                validated = self._validate_recovery_batch(docs)
+            except TrialBatchAborted as exc:
+                # No publication happened: the store is untouched.
+                logger.error(str(exc))
+                raise
+            tids = self._insert_trial_docs(validated)
+            if refresh:
+                self.refresh()
+            return BatchRecoveryResult(
+                BATCH_STATE_COMPLETED,
+                submitted=submitted,
+                inserted=len(tids),
+                tids=tids,
+            )
 
     def new_trial_ids(self, n):
-        aa = len(self._ids)
-        rval = list(range(aa, aa + n))
-        self._ids.update(rval)
-        return rval
+        with self._lock:
+            aa = len(self._ids)
+            rval = list(range(aa, aa + n))
+            self._ids.update(rval)
+            return rval
 
     def new_trial_docs(self, tids, specs, results, miscs):
         assert len(tids) == len(specs) == len(results) == len(miscs)
@@ -494,9 +735,10 @@ class Trials:
         return rval
 
     def delete_all(self):
-        self._dynamic_trials = []
-        self.attachments = {}
-        self.refresh()
+        with self._lock:
+            self._dynamic_trials = []
+            self.attachments = {}
+            self.refresh()
 
     def count_by_state_synced(self, arg, trials=None):
         """

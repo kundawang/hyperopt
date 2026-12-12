@@ -5,6 +5,10 @@ from importlib.metadata import PackageNotFoundError, version
 # -- Import built-in optimization algorithms
 from . import anneal, atpe, exceptions, hp, mix, rand, tpe
 from .base import (
+    BATCH_STATE_COMPLETED,
+    BATCH_STATE_FAILED,
+    BATCH_STATE_STOPPED,
+    BATCH_STATES,
     JOB_STATE_DONE,
     JOB_STATE_ERROR,
     JOB_STATE_NEW,
@@ -16,6 +20,7 @@ from .base import (
     STATUS_RUNNING,
     STATUS_STRINGS,
     STATUS_SUSPENDED,
+    BatchRecoveryResult,
     Ctrl,
     Domain,
     Trials,

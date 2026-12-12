@@ -102,6 +102,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import warnings
@@ -118,14 +119,18 @@ except:
     _has_mongo = False
 
 from .base import (
+    BATCH_STATE_COMPLETED,
+    BATCH_STATE_STOPPED,
     JOB_STATE_DONE,
     JOB_STATE_ERROR,
     JOB_STATE_NEW,
     JOB_STATE_RUNNING,
     JOB_STATES,
+    BatchRecoveryResult,
     Ctrl,
     InvalidTrial,
     SONify,
+    TrialBatchAborted,
     Trials,
     spec_from_misc,
 )
@@ -704,6 +709,10 @@ class MongoTrials(Trials):
         self._exp_key = exp_key
         self.cmd = cmd
         self.workdir = workdir
+        # MongoTrials does not call Trials.__init__, so the batch lock has to
+        # be created explicitly. It serializes batch recovery against refresh()
+        # and concurrent writers in the same process.
+        self._lock = threading.RLock()
         if refresh:
             self.refresh()
 
@@ -842,13 +851,80 @@ class MongoTrials(Trials):
         self._miscs = [_trials[_idx]["misc"] for _idx in jobsort]
 
     def refresh(self):
-        self.refresh_tids(None)
+        with self._lock:
+            self.refresh_tids(None)
 
     def _insert_trial_docs(self, docs):
         rval = []
         for doc in docs:
             rval.append(self.handle.jobs.insert(doc))
         return rval
+
+    def insert_trial_docs(self, docs):
+        """Validate the full list before the first database insert.
+
+        A failure in the middle of the inserts removes the documents already
+        written, so callers never observe a partial batch in the database.
+        """
+        with self._lock:
+            validated = [self.assert_valid_trial(SONify(doc)) for doc in docs]
+            inserted_ids = []
+            try:
+                for doc in validated:
+                    inserted_ids.append(self.handle.jobs.insert(doc))
+            except Exception:
+                if inserted_ids:
+                    self.handle.jobs.delete_many({"_id": {"$in": inserted_ids}})
+                raise
+            return inserted_ids
+
+    def _existing_tids(self):
+        query = {}
+        if self._exp_key is not None:
+            query["exp_key"] = self._exp_key
+        return {row["tid"] for row in self.handle.jobs.find(query, projection=["tid"])}
+
+    def recover_trial_docs(self, docs, refresh=True):
+        """Atomic offline-trial recovery against a MongoDB collection.
+
+        Mirrors :meth:`Trials.recover_trial_docs`: the whole batch is
+        validated (including a duplicate-id check against the documents
+        already in the database) before any insert is attempted. If a database
+        insert fails partway through, every document written by this batch is
+        deleted again before the error propagates, so concurrent workers can
+        never pick up a prefix of the batch.
+        """
+        submitted = len(docs)
+        if submitted == 0:
+            return BatchRecoveryResult(BATCH_STATE_STOPPED, submitted=0)
+        with self._lock:
+            try:
+                validated = self._validate_recovery_batch(docs)
+            except TrialBatchAborted:
+                raise
+            tids = [doc["tid"] for doc in validated]
+            inserted_ids = []
+            try:
+                for doc in validated:
+                    inserted_ids.append(self.handle.jobs.insert(doc))
+            except Exception as exc:
+                # Roll back the published prefix to preserve all-or-nothing.
+                if inserted_ids:
+                    self.handle.jobs.delete_many({"_id": {"$in": inserted_ids}})
+                aborted = TrialBatchAborted(
+                    "trial recovery batch failed during database insert and was "
+                    "rolled back (%d/%d docs had been written): %s"
+                    % (len(inserted_ids), submitted, exc)
+                )
+                raise aborted from exc
+            if refresh:
+                self.refresh()
+            return BatchRecoveryResult(
+                BATCH_STATE_COMPLETED,
+                submitted=submitted,
+                inserted=len(tids),
+                tids=tids,
+            )
 
     def count_by_state_unsynced(self, arg):
         exp_key = self._exp_key
